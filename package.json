@@ -1,7 +1,7 @@
 {
   "name": "tbc-homework-with-express",
   "version": "1.0.0",
-  "description": "Express.js backend project with three GET endpoints",
+  "description": "Express.js backend project with full CRUD endpoints for user, projects, and skills",
   "main": "src/server.js",
   "scripts": {
     "start": "node src/server.js",

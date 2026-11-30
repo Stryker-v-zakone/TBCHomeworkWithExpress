@@ -1,7 +1,11 @@
 const express = require('express');
-const { user, projects, skills } = require('./data/portfolioData');
+const { createStore } = require('./data/store');
+const { createUserRouter } = require('./routes/userRoutes');
+const { createProjectsRouter } = require('./routes/projectsRoutes');
+const { createSkillsRouter } = require('./routes/skillsRoutes');
 
 const app = express();
+const store = createStore();
 
 app.use(express.json());
 
@@ -16,20 +20,9 @@ app.get('/', (req, res) => {
   });
 });
 
-// 1. GET /user - returns information about the user
-app.get('/user', (req, res) => {
-  res.status(200).json(user);
-});
-
-// 2. GET /projects - returns an array of projects
-app.get('/projects', (req, res) => {
-  res.status(200).json(projects);
-});
-
-// 3. GET /skills - custom GET endpoint returning technical skills
-app.get('/skills', (req, res) => {
-  res.status(200).json(skills);
-});
+app.use('/user', createUserRouter(store));
+app.use('/projects', createProjectsRouter(store));
+app.use('/skills', createSkillsRouter(store));
 
 // Handle unknown routes
 app.use((req, res) => {
@@ -38,5 +31,17 @@ app.use((req, res) => {
     availableRoutes: ['/user', '/projects', '/skills'],
   });
 });
+
+// Handle malformed JSON payloads and unexpected errors
+app.use((err, req, res, next) => {
+  if (err && err.type === 'entity.parse.failed') {
+    return res.status(400).json({ error: 'Invalid JSON payload' });
+  }
+  return res.status(err.status || 500).json({
+    error: err.message || 'Internal server error',
+  });
+});
+
+app.resetStore = store.reset;
 
 module.exports = app;
