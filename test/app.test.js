@@ -1,11 +1,19 @@
 const { describe, it, before, after, beforeEach } = require('node:test');
 const assert = require('node:assert/strict');
+const mongoose = require('mongoose');
+const { MongoMemoryServer } = require('mongodb-memory-server');
 const app = require('../src/app');
-const { user, projects, skills } = require('../src/data/portfolioData');
+const { connectDB, disconnectDB } = require('../src/db/connection');
+const { resetAndSeed, seedIfEmpty } = require('../src/db/seed');
+const User = require('../src/models/User');
+const Project = require('../src/models/Project');
+const Skill = require('../src/models/Skill');
 
-describe('Express API endpoints and CRUD operations', () => {
+describe('Express MongoDB CRUD API', () => {
+  let mongoServer;
   let server;
   let baseUrl;
+  let seeded;
 
   async function request(path, options = {}) {
     const headers = { ...(options.headers || {}) };
@@ -23,27 +31,38 @@ describe('Express API endpoints and CRUD operations', () => {
     return { status: res.status, data };
   }
 
-  before(async () => {
-    await new Promise((resolve) => {
-      server = app.listen(0, () => {
-        const { port } = server.address();
-        baseUrl = `http://127.0.0.1:${port}`;
-        resolve();
+  before(
+    async () => {
+      mongoServer = await MongoMemoryServer.create();
+      await connectDB(mongoServer.getUri());
+      await new Promise((resolve) => {
+        server = app.listen(0, () => {
+          const { port } = server.address();
+          baseUrl = `http://127.0.0.1:${port}`;
+          resolve();
+        });
       });
-    });
-  });
+    },
+    { timeout: 120000 },
+  );
 
   after(async () => {
-    await new Promise((resolve, reject) => {
-      server.close((err) => (err ? reject(err) : resolve()));
-    });
+    if (server) {
+      await new Promise((resolve, reject) => {
+        server.close((err) => (err ? reject(err) : resolve()));
+      });
+    }
+    await disconnectDB();
+    if (mongoServer) {
+      await mongoServer.stop();
+    }
   });
 
-  beforeEach(() => {
-    app.resetStore();
+  beforeEach(async () => {
+    seeded = await resetAndSeed();
   });
 
-  describe('Base & GET endpoints', () => {
+  describe('Base, seeding & error handling', () => {
     it('GET / returns API info and available endpoints', async () => {
       const { status, data } = await request('/');
       assert.equal(status, 200);
@@ -57,25 +76,17 @@ describe('Express API endpoints and CRUD operations', () => {
       });
     });
 
-    it('GET /user returns user information', async () => {
-      const { status, data } = await request('/user');
-      assert.equal(status, 200);
-      assert.equal(data.firstName, 'მიხეილ');
-      assert.equal(data.lastName, 'საგრადიანი');
-      assert.deepEqual(data, user);
-    });
-
-    it('GET /projects returns an array of projects', async () => {
-      const { status, data } = await request('/projects');
-      assert.equal(status, 200);
-      assert.ok(Array.isArray(data));
-      assert.deepEqual(data, projects);
-    });
-
-    it('GET /skills returns technical skills', async () => {
-      const { status, data } = await request('/skills');
-      assert.equal(status, 200);
-      assert.deepEqual(data, skills);
+    it('seedIfEmpty populates empty DB once and skips when data exists', async () => {
+      assert.equal(await seedIfEmpty(), false);
+      await Promise.all([
+        User.deleteMany({}),
+        Project.deleteMany({}),
+        Skill.deleteMany({}),
+      ]);
+      assert.equal(await seedIfEmpty(), true);
+      assert.equal(await User.countDocuments(), 1);
+      assert.equal(await Project.countDocuments(), 3);
+      assert.equal(await Skill.countDocuments(), 10);
     });
 
     it('returns 404 for unknown routes and 400 for malformed JSON', async () => {
@@ -96,20 +107,24 @@ describe('Express API endpoints and CRUD operations', () => {
     });
   });
 
-  describe('/user CRUD', () => {
-    it('supports GET by id and validates id', async () => {
-      const valid = await request('/user/1');
-      assert.equal(valid.status, 200);
-      assert.deepEqual(valid.data, user);
+  describe('/user MongoDB CRUD', () => {
+    it('GET /user and GET /user/:id read from MongoDB and validate ids', async () => {
+      const list = await request('/user');
+      assert.equal(list.status, 200);
+      assert.equal(list.data.length, 1);
+      assert.equal(list.data[0].firstName, 'მიხეილ');
 
-      const missing = await request('/user/99');
-      assert.equal(missing.status, 404);
+      const userId = seeded.users[0]._id.toString();
+      const single = await request(`/user/${userId}`);
+      assert.equal(single.status, 200);
+      assert.equal(single.data._id, userId);
 
-      const invalid = await request('/user/abc');
-      assert.equal(invalid.status, 400);
+      const missingId = new mongoose.Types.ObjectId().toString();
+      assert.equal((await request(`/user/${missingId}`)).status, 404);
+      assert.equal((await request('/user/not-an-object-id')).status, 400);
     });
 
-    it('POST /user creates or updates the user and validates input', async () => {
+    it('POST /user persists a new user in MongoDB and validates input', async () => {
       const bad = await request('/user', {
         method: 'POST',
         body: { firstName: 'Giorgi' },
@@ -123,16 +138,21 @@ describe('Express API endpoints and CRUD operations', () => {
           lastName: 'ბერიძე',
           age: 26,
           role: 'Fullstack Developer',
+          email: 'GIORGI@EXAMPLE.COM',
         },
       });
       assert.equal(created.status, 201);
-      assert.equal(created.data.id, 1);
-      assert.equal(created.data.firstName, 'გიორგი');
-      assert.equal(created.data.role, 'Fullstack Developer');
+      assert.ok(created.data._id);
+      assert.equal(created.data.email, 'giorgi@example.com');
+
+      const all = await request('/user');
+      assert.equal(all.data.length, 2);
     });
 
-    it('PUT /user replaces user and PATCH /user partially updates user', async () => {
-      const replaced = await request('/user', {
+    it('PUT /user/:id replaces user and PATCH /user/:id partially updates user', async () => {
+      const userId = seeded.users[0]._id.toString();
+
+      const replaced = await request(`/user/${userId}`, {
         method: 'PUT',
         body: {
           firstName: 'ნინო',
@@ -141,14 +161,10 @@ describe('Express API endpoints and CRUD operations', () => {
         },
       });
       assert.equal(replaced.status, 200);
-      assert.deepEqual(replaced.data, {
-        id: 1,
-        firstName: 'ნინო',
-        lastName: 'კაპანაძე',
-        age: 24,
-      });
+      assert.equal(replaced.data.firstName, 'ნინო');
+      assert.equal(replaced.data.role, '');
 
-      const patched = await request('/user/1', {
+      const patched = await request(`/user/${userId}`, {
         method: 'PATCH',
         body: { role: 'Senior Backend Engineer', age: 25 },
       });
@@ -157,49 +173,37 @@ describe('Express API endpoints and CRUD operations', () => {
       assert.equal(patched.data.role, 'Senior Backend Engineer');
       assert.equal(patched.data.age, 25);
 
-      const emptyPatch = await request('/user', {
-        method: 'PATCH',
-        body: {},
-      });
-      assert.equal(emptyPatch.status, 400);
+      assert.equal((await request(`/user/${userId}`, { method: 'PATCH', body: {} })).status, 400);
     });
 
-    it('DELETE /user removes user, subsequent ops return 404, POST recreates it', async () => {
-      const deleted = await request('/user', { method: 'DELETE' });
+    it('DELETE /user/:id removes user from MongoDB', async () => {
+      const userId = seeded.users[0]._id.toString();
+      const deleted = await request(`/user/${userId}`, { method: 'DELETE' });
       assert.equal(deleted.status, 200);
-      assert.equal(deleted.data.user.id, 1);
+      assert.equal(deleted.data.data._id, userId);
 
-      assert.equal((await request('/user')).status, 404);
-      assert.equal(
-        (await request('/user', { method: 'PUT', body: { firstName: 'A', lastName: 'B' } })).status,
-        404,
-      );
-      assert.equal(
-        (await request('/user', { method: 'PATCH', body: { role: 'Dev' } })).status,
-        404,
-      );
-      assert.equal((await request('/user', { method: 'DELETE' })).status, 404);
-
-      const recreated = await request('/user', {
-        method: 'POST',
-        body: { firstName: 'მიხეილ', lastName: 'საგრადიანი' },
-      });
-      assert.equal(recreated.status, 201);
-      assert.equal(recreated.data.id, 1);
+      assert.equal((await request(`/user/${userId}`)).status, 404);
+      assert.equal((await request(`/user/${userId}`, { method: 'DELETE' })).status, 404);
     });
   });
 
-  describe('/projects CRUD', () => {
-    it('GET /projects/:id returns a single project and handles errors', async () => {
-      const ok = await request('/projects/2');
-      assert.equal(ok.status, 200);
-      assert.deepEqual(ok.data, projects[1]);
+  describe('/projects MongoDB CRUD', () => {
+    it('GET /projects and GET /projects/:id read projects and handle errors', async () => {
+      const list = await request('/projects');
+      assert.equal(list.status, 200);
+      assert.equal(list.data.length, 3);
 
-      assert.equal((await request('/projects/999')).status, 404);
-      assert.equal((await request('/projects/not-a-number')).status, 400);
+      const projectId = seeded.projects[1]._id.toString();
+      const single = await request(`/projects/${projectId}`);
+      assert.equal(single.status, 200);
+      assert.equal(single.data.title, 'E-Commerce Backend');
+
+      const missingId = new mongoose.Types.ObjectId().toString();
+      assert.equal((await request(`/projects/${missingId}`)).status, 404);
+      assert.equal((await request('/projects/bad-id')).status, 400);
     });
 
-    it('POST /projects creates a new project with incremented id', async () => {
+    it('POST /projects creates a new project in MongoDB', async () => {
       const bad = await request('/projects', {
         method: 'POST',
         body: { description: 'Missing title' },
@@ -216,153 +220,125 @@ describe('Express API endpoints and CRUD operations', () => {
         },
       });
       assert.equal(created.status, 201);
-      assert.equal(created.data.id, 4);
+      assert.ok(created.data._id);
       assert.equal(created.data.title, 'Chat WebSocket Server');
 
       const list = await request('/projects');
       assert.equal(list.data.length, 4);
     });
 
-    it('PUT /projects/:id and PATCH /projects/:id update projects correctly', async () => {
-      const replaced = await request('/projects/1', {
+    it('PUT /projects/:id and PATCH /projects/:id update project in MongoDB', async () => {
+      const projectId = seeded.projects[0]._id.toString();
+
+      const replaced = await request(`/projects/${projectId}`, {
         method: 'PUT',
         body: {
           title: 'Updated Task API',
-          technologies: ['Express.js'],
+          technologies: ['Express.js', 'MongoDB'],
           year: 2026,
         },
       });
       assert.equal(replaced.status, 200);
-      assert.deepEqual(replaced.data, {
-        id: 1,
-        title: 'Updated Task API',
-        description: '',
-        technologies: ['Express.js'],
-        year: 2026,
-        githubUrl: '',
-      });
+      assert.equal(replaced.data.title, 'Updated Task API');
+      assert.equal(replaced.data.description, '');
 
-      const patched = await request('/projects/1', {
+      const patched = await request(`/projects/${projectId}`, {
         method: 'PATCH',
-        body: { description: 'Added Swagger docs' },
+        body: { description: 'Added Mongoose persistence' },
       });
       assert.equal(patched.status, 200);
       assert.equal(patched.data.title, 'Updated Task API');
-      assert.equal(patched.data.description, 'Added Swagger docs');
+      assert.equal(patched.data.description, 'Added Mongoose persistence');
 
+      const missingId = new mongoose.Types.ObjectId().toString();
       assert.equal(
-        (await request('/projects/999', { method: 'PATCH', body: { title: 'X' } })).status,
+        (await request(`/projects/${missingId}`, { method: 'PATCH', body: { title: 'X' } })).status,
         404,
       );
     });
 
-    it('DELETE /projects/:id removes project and allocates fresh id afterwards', async () => {
-      const deleted = await request('/projects/3', { method: 'DELETE' });
+    it('DELETE /projects/:id removes project from MongoDB', async () => {
+      const projectId = seeded.projects[2]._id.toString();
+      const deleted = await request(`/projects/${projectId}`, { method: 'DELETE' });
       assert.equal(deleted.status, 200);
-      assert.equal(deleted.data.project.id, 3);
+      assert.equal(deleted.data.data._id, projectId);
 
-      assert.equal((await request('/projects/3')).status, 404);
-      assert.equal((await request('/projects/3', { method: 'DELETE' })).status, 404);
-
-      const created = await request('/projects', {
-        method: 'POST',
-        body: { title: 'After Delete Project' },
-      });
-      assert.equal(created.status, 201);
-      assert.equal(created.data.id, 4);
+      assert.equal((await request(`/projects/${projectId}`)).status, 404);
+      assert.equal((await request(`/projects/${projectId}`, { method: 'DELETE' })).status, 404);
     });
   });
 
-  describe('/skills CRUD', () => {
-    it('GET /skills/:category returns category array or 404', async () => {
-      const ok = await request('/skills/languages');
-      assert.equal(ok.status, 200);
-      assert.deepEqual(ok.data, skills.languages);
+  describe('/skills MongoDB CRUD', () => {
+    it('GET /skills supports listing all skills, filtering by category, and GET /:id', async () => {
+      const all = await request('/skills');
+      assert.equal(all.status, 200);
+      assert.equal(all.data.length, 10);
 
-      assert.equal((await request('/skills/unknown')).status, 404);
+      const languages = await request('/skills?category=languages');
+      assert.equal(languages.status, 200);
+      assert.equal(languages.data.length, 3);
+      assert.ok(languages.data.every((item) => item.category === 'languages'));
+
+      const skillId = seeded.skills[0]._id.toString();
+      const single = await request(`/skills/${skillId}`);
+      assert.equal(single.status, 200);
+      assert.equal(single.data._id, skillId);
+
+      assert.equal((await request('/skills/bad-id')).status, 400);
     });
 
-    it('POST /skills and POST /skills/:category add new skills and reject unsafe keys', async () => {
-      const byCategoryField = await request('/skills', {
+    it('POST /skills creates a skill in MongoDB and validates required fields', async () => {
+      const bad = await request('/skills', {
         method: 'POST',
-        body: { category: 'languages', skill: 'Python' },
+        body: { name: 'Python' },
       });
-      assert.equal(byCategoryField.status, 201);
-      assert.ok(byCategoryField.data.languages.includes('Python'));
+      assert.equal(bad.status, 400);
 
-      const byMap = await request('/skills', {
+      const created = await request('/skills', {
         method: 'POST',
-        body: { cloud: ['AWS', 'GCP'] },
+        body: {
+          name: 'Mongoose',
+          category: 'databases',
+          level: 'Advanced',
+        },
       });
-      assert.equal(byMap.status, 201);
-      assert.deepEqual(byMap.data.cloud, ['AWS', 'GCP']);
-
-      const byParam = await request('/skills/tools', {
-        method: 'POST',
-        body: { skill: 'Insomnia' },
-      });
-      assert.equal(byParam.status, 201);
-      assert.ok(byParam.data.skills.includes('Insomnia'));
-
-      const unsafe = await request('/skills', {
-        method: 'POST',
-        body: { category: 'constructor', skill: 'bad' },
-      });
-      assert.equal(unsafe.status, 400);
+      assert.equal(created.status, 201);
+      assert.equal(created.data.name, 'Mongoose');
+      assert.equal(created.data.category, 'databases');
+      assert.equal(created.data.level, 'Advanced');
     });
 
-    it('PUT and PATCH update full skills object or individual categories', async () => {
-      const patchedCategory = await request('/skills/languages', {
-        method: 'PATCH',
-        body: { oldSkill: 'SQL', newSkill: 'PostgreSQL' },
-      });
-      assert.equal(patchedCategory.status, 200);
-      assert.deepEqual(patchedCategory.data.skills, ['JavaScript', 'TypeScript', 'PostgreSQL']);
+    it('PUT /skills/:id and PATCH /skills/:id update skill in MongoDB', async () => {
+      const skillId = seeded.skills[0]._id.toString();
 
-      const missingOldSkill = await request('/skills/languages', {
-        method: 'PATCH',
-        body: { oldSkill: 'COBOL', newSkill: 'Rust' },
-      });
-      assert.equal(missingOldSkill.status, 404);
-
-      const patchedAll = await request('/skills', {
-        method: 'PATCH',
-        body: { frameworks: ['Express.js', 'Fastify'] },
-      });
-      assert.equal(patchedAll.status, 200);
-      assert.deepEqual(patchedAll.data.frameworks, ['Express.js', 'Fastify']);
-
-      const replacedCategory = await request('/skills/databases', {
+      const replaced = await request(`/skills/${skillId}`, {
         method: 'PUT',
-        body: ['Redis'],
+        body: {
+          name: 'TypeScript',
+          category: 'languages',
+        },
       });
-      assert.equal(replacedCategory.status, 200);
-      assert.deepEqual(replacedCategory.data.skills, ['Redis']);
+      assert.equal(replaced.status, 200);
+      assert.equal(replaced.data.name, 'TypeScript');
+      assert.equal(replaced.data.level, 'Intermediate');
 
-      const replacedAll = await request('/skills', {
-        method: 'PUT',
-        body: { languages: ['Go', 'Rust'] },
+      const patched = await request(`/skills/${skillId}`, {
+        method: 'PATCH',
+        body: { level: 'Expert' },
       });
-      assert.equal(replacedAll.status, 200);
-      assert.deepEqual(replacedAll.data, { languages: ['Go', 'Rust'] });
+      assert.equal(patched.status, 200);
+      assert.equal(patched.data.name, 'TypeScript');
+      assert.equal(patched.data.level, 'Expert');
     });
 
-    it('DELETE removes individual skill, category, or all skills', async () => {
-      const delItem = await request('/skills/tools/Docker', { method: 'DELETE' });
-      assert.equal(delItem.status, 200);
-      assert.deepEqual(delItem.data.skills.tools, ['Git', 'Postman']);
+    it('DELETE /skills/:id removes skill from MongoDB', async () => {
+      const skillId = seeded.skills[0]._id.toString();
+      const deleted = await request(`/skills/${skillId}`, { method: 'DELETE' });
+      assert.equal(deleted.status, 200);
+      assert.equal(deleted.data.data._id, skillId);
 
-      assert.equal((await request('/skills/tools/Docker', { method: 'DELETE' })).status, 404);
-
-      const delCategory = await request('/skills/tools', { method: 'DELETE' });
-      assert.equal(delCategory.status, 200);
-      assert.equal((await request('/skills/tools')).status, 404);
-
-      const delAll = await request('/skills', { method: 'DELETE' });
-      assert.equal(delAll.status, 200);
-      assert.deepEqual((await request('/skills')).data, {});
-
-      assert.equal((await request('/skills', { method: 'DELETE' })).status, 404);
+      assert.equal((await request(`/skills/${skillId}`)).status, 404);
+      assert.equal((await request(`/skills/${skillId}`, { method: 'DELETE' })).status, 404);
     });
   });
 });
